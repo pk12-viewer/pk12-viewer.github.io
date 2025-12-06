@@ -1,0 +1,1299 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <title>Map</title>
+  <script src="https://unpkg.com/p5@1.10.0/lib/p5.min.js"></script>
+  <script src="https://unpkg.com/d3@7"></script>
+  <link rel="stylesheet" href="css.css">
+</head>
+
+<body>
+  <div class="app">
+    <div id="stage">
+      <div class="hint"></div>
+    </div>
+    <aside id="panel">
+      <div id="toolbar">
+        <button id="btn-new" class="btn" title="New Graph">＋</button>
+        <button id="btn-import" class="btn" title="Import JSON">🢙</button>
+        <button id="btn-diffuse" class="btn" title="Reload">⟳</button>
+        <button id="btn-export" class="btn" title="Export Selection">🖫 </button>
+      </div>
+      <div id="selected-nodes"></div>
+      <div id="denied-nodes"></div>
+      <div id="top-nodes"></div>
+      <div id="search-form">
+        <input type="text" id="search-input" placeholder="Search nodes by name..." autocomplete="off">
+        <div id="search-results"></div>
+      </div>
+      <h2>Node info</h2>
+      <p>Click any node to see its details here.</p>
+      <div class="img"></div>
+      <div class="links"></div>
+      <div class="relationships"></div>
+      <div class="meta"></div>
+    </aside>
+  </div>
+
+  <script>
+    /** CONFIG & GLOBALS ------------------------------------------------- */
+
+    // Style
+    const R_MIN = 4, R_MAX = 20;
+    const ALPHA_MIN = 0.10, ALPHA_MAX = 0.99;
+
+    // Focus high-weight nodes
+    const THRESH_WEIGHT = 0.5;
+    const FOCUS_STRENGTH_MAX = 0.5;
+    const SELECTED_CENTER_STRENGTH = 0.8;
+
+    // Diffusion / reseed
+    const DIFFUSION_STEPS = 4;
+    const WEIGHT_RESEED_DECAY = 0.45;
+    const DECAY_GAIN = 0.271828;
+    const DECAY_RESIDUAL = 0.037;
+    const MAX_STRONG_NODES = 8;
+    const MAX_RESEED_ITERATIONS = 20;
+    const GLOBAL_DIFFUSION_LINK_TOPW = 0.7;
+    const RANDOM_WALK_GAIN = 0.04;
+    const RANDOM_WALK_STEPS_NODES = 0.2;
+
+    // Selected nodes
+    const SELECTED_DECAY_FACTOR = 0.8;
+    const SELECTED_MIN_WEIGHT = 0.3;
+    const SELECTED_INCREASE = 0.1;
+
+    // Forces (constants)
+    const LINK_DISTANCE = 56;
+    const LINK_STRENGTH = 0.60;
+    const BODY_CHARGE = -80;
+    const STRONG_BODY_CHARGE = -400;  // For nodes with norm > THRESH_WEIGHT
+    const SELECTED_BODY_CHARGE = -1000;
+    const COLLIDE_STRENGTH = 0.90;
+    const ALPHA_DECAY = 0.10;
+
+    // Graph size limits
+    const MAX_NODES = 4000;
+    let _debug = false;
+
+    // Data Globals
+    let nodes = [], links = [], adj = [];
+    let graphData = null;
+    let sim = null;
+
+    // State Globals
+    let selectedNodes = new Set();
+    let hovered = null;
+    let setup_called = false;
+    let currentSearchResults = [];
+    let offsetX = 0, offsetY = 0; // Global pan offset
+    let zoom = 1.0;
+    const ZOOM_MIN = 0.1, ZOOM_MAX = 5.0, ZOOM_SENSITIVITY = 0.001;
+    const imageCache = new Map();
+
+    // DOM Elements
+    const panel = document.getElementById('panel');
+    const btnNew = document.getElementById('btn-new');
+    const btnExport = document.getElementById('btn-export');
+    const btnDiffuse = document.getElementById('btn-diffuse');
+    const btnImport = document.getElementById('btn-import');
+    const selectedNodesContainer = document.getElementById('selected-nodes');
+    const deniedNodesContainer = document.getElementById('denied-nodes');
+    const topNodesContainer = document.getElementById('top-nodes');
+    const searchInput = document.getElementById('search-input');
+    const searchResults = document.getElementById('search-results');
+
+    function debug(...args) {
+      if (_debug) console.log('[DEBUG]', ...args);
+    }
+
+    /** SETUP & DATA ----------------------------------------------------- */
+
+    // Get query str ?graph=graph.json
+    let json_file = "graph.json";
+    try {
+      json_file = window.location.search.split('?graph=')[1].split('&')[0];
+    } catch (e) {
+      console.log("Notice: No graph specified, using default graph.json");
+    }
+    console.log(json_file);
+
+    // Fetch and process graph data
+    fetch(json_file)
+      .then(r => r.json())
+      .then(data => {
+        graphData = data;
+        // Use importGraph for initial load (silent mode)
+        importGraph(data, true);
+
+        // Initialize visualization after data is loaded
+        if (typeof initVisualization === 'function') initVisualization();
+        setup();
+      })
+      .catch(err => console.error('Error loading graph.json:', err));
+
+    function setup() {
+      const cnv = createCanvas(window.innerWidth - 320, window.innerHeight);
+      cnv.parent('stage'); pixelDensity(1);
+
+      nodes.forEach(n => { n.x = Math.random() * width; n.y = Math.random() * height; });
+
+      // Build the simulation NOW (width/height exist)
+      sim = d3.forceSimulation(nodes)
+        .force("link", d3.forceLink(links).id((d, i) => i).distance(LINK_DISTANCE).strength(LINK_STRENGTH))
+        .alphaDecay(ALPHA_DECAY);
+
+      updateForces();
+
+      // Initialize with global diffusion to highlight central nodes
+      globalDiffusion();
+
+      // Trim graph if too large
+      if (nodes.length > MAX_NODES) {
+        console.log(`Graph has ${nodes.length} nodes, trimming to ${MAX_NODES}...`);
+        trimLeafNodes();
+        console.log(`After trimming: ${nodes.length} nodes, ${links.length} links`);
+
+        // Rebuild simulation with trimmed data
+        sim.nodes(nodes);
+        sim.force("link").links(links);
+        // normalizeVisual will call updateForces and restart
+        normalizeVisual();
+      }
+
+      // Toolbar buttons
+      btnNew.addEventListener('click', () => {
+        const graphId = generateRandomHex(32);
+        const secureHash = generateRandomHex(64);
+        window.location.href = `/?graph=${graphId}.json#${secureHash}`;
+      });
+
+      btnExport.addEventListener('click', exportSelection);
+
+      btnDiffuse.addEventListener('click', () => {
+        globalDiffusion();
+      });
+
+      btnImport.addEventListener('click', () => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.json';
+        input.onchange = e => {
+          const file = e.target.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = event => {
+            try {
+              const data = JSON.parse(event.target.result);
+              importGraph(data);
+            } catch (err) {
+              console.error('Error parsing JSON:', err);
+              alert('Invalid JSON file');
+            }
+          };
+          reader.readAsText(file);
+        };
+        input.click();
+      });
+
+      // drag & pan
+      let draggingNode = null;
+      let isPanning = false;
+      let startPanX = 0, startPanY = 0;
+      const c = cnv.elt;
+
+      if (!setup_called) {
+        setup_called = true;
+        c.addEventListener('mousedown', e => {
+          const picked = pickNode(mouseX, mouseY, 10);
+          if (picked) {
+            draggingNode = picked;
+            sim.alphaTarget(0.3).restart();
+            draggingNode.fx = draggingNode.x;
+            draggingNode.fy = draggingNode.y;
+          } else {
+            isPanning = true;
+            startPanX = mouseX - offsetX;
+            startPanY = mouseY - offsetY;
+            c.style.cursor = 'grabbing';
+          }
+        });
+
+        c.addEventListener('mousemove', e => {
+          if (draggingNode) {
+            draggingNode.fx = (mouseX - offsetX) / zoom;
+            draggingNode.fy = (mouseY - offsetY) / zoom;
+          } else if (isPanning) {
+            offsetX = mouseX - startPanX;
+            offsetY = mouseY - startPanY;
+          }
+        });
+
+        c.addEventListener('mouseup', e => {
+          if (draggingNode) {
+            draggingNode.fx = null;
+            draggingNode.fy = null;
+            draggingNode = null;
+            sim.alphaTarget(0);
+          }
+          if (isPanning) {
+            isPanning = false;
+            c.style.cursor = 'default';
+          }
+        });
+
+        c.addEventListener('click', e => {
+          if (isPanning) return; // Don't trigger click if we were panning
+          // Small threshold to distinguish click from drag
+          const picked = pickNode(mouseX, mouseY, 15);
+          debug('Canvas clicked, picked node:', picked ? picked.id : 'none');
+          if (picked) {
+            selectNode(picked);
+          }
+        });
+
+        c.addEventListener('contextmenu', e => {
+          e.preventDefault();
+          const picked = pickNode(mouseX, mouseY, 15);
+          if (picked) {
+            toggleDenied(picked);
+          }
+          return false;
+        });
+      }
+
+      textFont('ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace'); textSize(12);
+    }
+
+    function windowResized() {
+      resizeCanvas(window.innerWidth - 320, window.innerHeight);
+      updateForces();
+    }
+
+    function mouseWheel(event) {
+      // Only zoom if mouse is over the canvas
+      if (event.target.tagName !== 'CANVAS') return true;
+
+      const zoomOld = zoom;
+      zoom -= event.delta * ZOOM_SENSITIVITY;
+      zoom = constrain(zoom, ZOOM_MIN, ZOOM_MAX);
+
+      // Zoom towards mouse pointer
+      const wx = (mouseX - offsetX) / zoomOld;
+      const wy = (mouseY - offsetY) / zoomOld;
+
+      offsetX = mouseX - wx * zoom;
+      offsetY = mouseY - wy * zoom;
+
+      return false;
+    }
+
+    function updateForces() {
+      if (!sim) return;
+      sim.force("charge", d3.forceManyBody().strength(d => {
+        if (d.meta.selected) return SELECTED_BODY_CHARGE;
+        if ((d.meta.norm ?? 0) > THRESH_WEIGHT) return STRONG_BODY_CHARGE;
+        return BODY_CHARGE;
+      }))
+        .force("collide", d3.forceCollide().radius(d => d.r + 1.5).strength(COLLIDE_STRENGTH))
+        .force("center", d3.forceCenter(width / 2, height / 2))
+        .force("focusX", d3.forceX(() => width / 2).strength(focusStrength))
+        .force("focusY", d3.forceY(() => height / 2).strength(focusStrength))
+        .force("selectedX", d3.forceX(() => width / 2).strength(selectedStrength))
+        .force("selectedY", d3.forceY(() => height / 2).strength(selectedStrength));
+    }
+
+    function trimLeafNodes() {
+      // Identify candidates for removal: nodes with 0, 1, or 2 neighbors
+      let candidates = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const degree = adj[i].length;
+        if (degree <= 2) {
+          candidates.push({
+            node: nodes[i],
+            index: i,
+            weight: nodes[i].meta.weight,
+            degree: degree
+          });
+        }
+      }
+
+      // Sort by degree ascending (0 -> 1 -> 2), then by weight ascending
+      candidates.sort((a, b) => {
+        if (a.degree !== b.degree) return a.degree - b.degree;
+        return a.weight - b.weight;
+      });
+
+      // Calculate how many to remove
+      const toRemove = Math.min(candidates.length, nodes.length - MAX_NODES);
+      if (toRemove <= 0) return;
+
+      // Create set of node indices to remove
+      const removeIndices = new Set();
+      for (let i = 0; i < toRemove; i++) {
+        removeIndices.add(candidates[i].index);
+      }
+
+      // Build index mapping (old index -> new index)
+      const indexMap = new Map();
+      let newIndex = 0;
+      for (let i = 0; i < nodes.length; i++) {
+        if (!removeIndices.has(i)) {
+          indexMap.set(i, newIndex);
+          newIndex++;
+        }
+      }
+
+      // Filter nodes
+      const newNodes = [];
+      for (let i = 0; i < nodes.length; i++) {
+        if (!removeIndices.has(i)) {
+          newNodes.push(nodes[i]);
+        }
+      }
+
+      // Filter and remap links
+      const newLinks = [];
+      for (const link of links) {
+        const sourceIdx = typeof link.source === 'object' ? nodes.indexOf(link.source) : link.source;
+        const targetIdx = typeof link.target === 'object' ? nodes.indexOf(link.target) : link.target;
+
+        if (!removeIndices.has(sourceIdx) && !removeIndices.has(targetIdx)) {
+          newLinks.push({
+            source: indexMap.get(sourceIdx),
+            target: indexMap.get(targetIdx),
+            w: link.w
+          });
+        }
+      }
+
+      // Rebuild adjacency list
+      const newAdj = Array.from({ length: newNodes.length }, () => []);
+      for (const e of newLinks) {
+        newAdj[e.source].push({ j: e.target, w: e.w });
+        newAdj[e.target].push({ j: e.source, w: e.w });
+      }
+
+      // Update globals
+      nodes = newNodes;
+      links = newLinks;
+      adj = newAdj;
+    }
+
+
+    /** PHYSICS ---------------------------------------------------------- */
+
+    function diffusion(steps = DIFFUSION_STEPS) {
+      for (let s = 0; s < steps; s++) {
+        const wOld = nodes.map(n => n.meta.weight);
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          // Skip denied nodes - they don't receive diffusion
+          if (n.meta.denied) continue;
+
+          const nbs = adj[i];
+          if (nbs.length === 0) continue;
+
+          // Calculate weighted neighbor values and find top 10
+          // Skip denied neighbors - they don't transmit diffusion
+          let nbWeights = [];
+          for (let k = 0; k < nbs.length; k++) {
+            const neighbor = nodes[nbs[k].j];
+            if (!neighbor.meta.denied) {
+              nbWeights.push(wOld[nbs[k].j] * nbs[k].w);
+            }
+          }
+          nbWeights.sort((a, b) => b - a);
+
+          const top10 = nbWeights.slice(0, 10);
+          const sumTop10 = top10.reduce((sum, w) => sum + w, 0);
+          const divisor = Math.max(top10.length, 3);
+          const target = sumTop10 / divisor;
+          nodes[i].meta.weight = (target + wOld[i]) / 2;
+        }
+      }
+      normalizeVisual();
+    }
+
+    function normalizeVisual() {
+      const max = maxWeight(nodes);
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        const t = n.meta.weight / max;
+        n.meta.norm = t;
+        // Ensure denied nodes maintain minimum size
+        if (n.meta.denied) {
+          n.r = R_MIN;
+          n.meta.alpha = ALPHA_MIN;
+        } else {
+          n.r = R_MIN + t * (R_MAX - R_MIN);
+          n.meta.alpha = ALPHA_MIN + t * (ALPHA_MAX - ALPHA_MIN);
+        }
+      }
+      if (sim) {
+        updateForces();
+        sim.alpha(0.6).restart();
+      }
+      updateTopNodesList();
+      updateDeniedNodesList();
+    }
+
+    function randomElement(_list = nodes, top_weight = 1) {
+      return _list[Math.floor(Math.random() * top_weight * _list.length)]
+    }
+
+    function randomWalk(steps, _nodes = nodes, _adj = adj) {
+      for (let i = 0; i < steps; i++) {
+        const nodeAdj = randomElement(_adj);
+
+        if (nodeAdj && nodeAdj.length > 0) {
+          const link = randomElement(nodeAdj, GLOBAL_DIFFUSION_LINK_TOPW);
+          const nb = _nodes[link.j];
+          // Skip denied nodes - they don't receive random walk weight
+          if (nb?.meta && !nb.meta.denied) nb.meta.weight += RANDOM_WALK_GAIN;
+        }
+      }
+    }
+
+    function globalDiffusion() {
+      // Random walk from neighbors to distribute initial weight based on centrality
+      const globalSteps = Math.floor(RANDOM_WALK_STEPS_NODES * nodes.length);
+
+      // 1. Standard global diffusion
+      randomWalk(globalSteps);
+
+      // 2. Selected diffusion (30% of global size)
+      if (selectedNodes.size > 0) {
+        const selectedSteps = Math.floor(globalSteps * 0.30);
+        randomWalk(selectedSteps, selectedNodes);
+      }
+
+      // 3. Heat diffusion
+      diffusion(DIFFUSION_STEPS);
+
+      // 4. Normalize
+      normalizeVisual();
+    }
+
+    function focusStrength(d) {
+      const t = d?.meta?.norm ?? 0;
+      return (t > THRESH_WEIGHT)
+        ? FOCUS_STRENGTH_MAX * (t - THRESH_WEIGHT) / (1 - THRESH_WEIGHT)
+        : 0;
+    }
+
+    function selectedStrength(d) {
+      if (d.meta.selected) return SELECTED_CENTER_STRENGTH;
+      // Strong nodes also get pulled to center, but less strongly
+      if ((d.meta.norm ?? 0) > THRESH_WEIGHT) return SELECTED_CENTER_STRENGTH * 0.5;
+      return 0;
+    }
+
+    function softDecayWeight(w, maxw, isSelected = false) {
+      if (maxw <= 0) return 0;
+      const wn = w / maxw;                           // 0..+
+      const s = Math.tanh(DECAY_GAIN * (wn - 0.5)); // -1..1 (centered at 0.5)
+      const soft = (s + 1) / 2;                      // 0..1
+      const decayed = DECAY_RESIDUAL + (1 - DECAY_RESIDUAL) * soft * wn;
+      const factor = isSelected ? SELECTED_DECAY_FACTOR : 1.0;
+      return decayed * maxw * WEIGHT_RESEED_DECAY * factor;
+    }
+
+    function decayNodes() {
+      const max_w = maxWeight(nodes);
+      for (const n of nodes) {
+        // Skip denied nodes - they don't participate in decay
+        if (n.meta.denied) {
+          n.meta.weight *= DECAY_RESIDUAL;
+          continue;
+        }
+        n.meta.weight = Math.max(
+          softDecayWeight(n.meta.weight, max_w, n.meta.selected),
+          n.meta.selected ? SELECTED_MIN_WEIGHT : DECAY_RESIDUAL
+        );
+      }
+    }
+
+    function maxWeight(nodes) {
+      let max = 0;
+      for (let i = 0; i < nodes.length; i++) {
+        // Skip denied nodes when calculating max weight
+        if (!nodes[i].meta.denied && nodes[i].meta.weight > max) {
+          max = nodes[i].meta.weight;
+        }
+      }
+      return max || 1;
+    }
+
+    function reseedFromNode(node) {
+      node.meta.weight = maxWeight(nodes);
+      reseed();
+    }
+
+    function strongUnselectedNodes() {
+      let strong_unselected = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        // Skip denied nodes
+        if ((n.meta.norm ?? 0) > THRESH_WEIGHT && !n.meta.selected && !n.meta.denied) {
+          strong_unselected.push(n);
+        }
+      }
+      return strong_unselected;
+    }
+
+    function reseed() {
+      let strong_unselected = strongUnselectedNodes();
+      let iterations = 0;
+      // Reseed until enough strong_unselected nodes decay
+      while (strong_unselected.length > MAX_STRONG_NODES && iterations < MAX_RESEED_ITERATIONS) {
+        decayNodes();
+        increaseSelectedWeight();
+        globalDiffusion();
+        normalizeVisual();
+
+        strong_unselected = strongUnselectedNodes();
+        iterations++;
+      }
+    }
+
+    function increaseSelectedWeight() {
+      for (const n of selectedNodes) {
+        // Skip denied nodes (shouldn't be selected anyway)
+        if (!n.meta.denied) {
+          n.meta.weight += SELECTED_INCREASE;
+        }
+      }
+    }
+
+    /** GUI & INTERACTION ------------------------------------------------ */
+
+    function draw() {
+      background(0);
+
+      // Apply pan offset
+      push();
+      translate(offsetX, offsetY);
+      scale(zoom);
+
+      hovered = pickNode(mouseX, mouseY, 10);
+      cursor(hovered ? 'pointer' : 'default');
+
+      // LINKS
+      strokeWeight(1);
+      for (const e of links) {
+        const s = (typeof e.source === 'object') ? e.source : nodes[e.source];
+        const t = (typeof e.target === 'object') ? e.target : nodes[e.target];
+        if (!s || !t) continue;
+        const avg = ((s.meta.norm ?? 0) + (t.meta.norm ?? 0)) / 2;
+        const [lr, lg, lb, la] = linkRGBA(avg);
+        const isConnectedToSelected = s.meta.selected || t.meta.selected;
+        const dim = hovered && hovered !== s && hovered !== t && !isConnectedToSelected;
+        stroke(lr, lg, lb, dim ? la * 0.35 : la); line(s.x, s.y, t.x, t.y);
+      }
+
+      // NODES
+      noStroke();
+      for (const n of nodes) {
+        if (n !== hovered) drawNodeVisual(n);
+      }
+      if (hovered) drawNodeVisual(hovered);
+
+      // Draw tooltips for selected and strong nodes (max 20)
+      // Collect candidates: selected nodes and strong nodes
+      const tooltipCandidates = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (n !== hovered && (selectedNodes.has(n) || (n.meta.norm ?? 0) > THRESH_WEIGHT)) {
+          tooltipCandidates.push(n);
+        }
+      }
+
+      // Sort by: selected first, then by weight descending
+      tooltipCandidates.sort((a, b) => {
+        const aSelected = selectedNodes.has(a) ? 1 : 0;
+        const bSelected = selectedNodes.has(b) ? 1 : 0;
+        if (aSelected !== bSelected) return bSelected - aSelected;
+        return (b.meta.norm ?? 0) - (a.meta.norm ?? 0);
+      });
+
+      // Draw top 20
+      const maxTooltips = 20;
+      for (let i = 0; i < Math.min(maxTooltips, tooltipCandidates.length); i++) {
+        drawTooltip(tooltipCandidates[i]);
+      }
+
+      if (hovered) drawTooltip(hovered);
+
+      pop(); // Restore transform
+    }
+
+    function updatePanel(n) {
+      const h2 = panel.querySelector('h2'); const p = panel.querySelector('p');
+      const imgC = panel.querySelector('.img'); const linksC = panel.querySelector('.links');
+      const relsC = panel.querySelector('.relationships'); const metaC = panel.querySelector('.meta');
+      h2.textContent = nodeName(n); p.textContent = n.meta.description || "—";
+      imgC.innerHTML = ""; if (n.meta.image) {
+        const img = document.createElement('img'); img.loading = 'lazy'; img.referrerPolicy = 'no-referrer';
+        img.src = n.meta.image; img.alt = nodeName(n); const wrap = document.createElement('div'); wrap.appendChild(img); imgC.className = 'img'; imgC.appendChild(wrap);
+      }
+      linksC.innerHTML = ""; linksC.className = 'links'; const Ls = Array.isArray(n.meta.links) ? n.meta.links : [];
+      if (Ls.length) { const h = document.createElement('div'); h.className = 'section-header'; h.textContent = "Links"; linksC.appendChild(h); }
+      for (const L of Ls) { const a = document.createElement('a'); a.href = L.href; a.target = "_blank"; a.rel = "noopener"; a.textContent = L.text || L.href; linksC.appendChild(a); }
+
+      // Relationships
+      relsC.innerHTML = "";
+      const nodeIndex = nodes.indexOf(n);
+      if (nodeIndex !== -1 && adj[nodeIndex]) {
+        const neighbors = adj[nodeIndex].map(edge => ({
+          node: nodes[edge.j],
+          weight: edge.w
+        }));
+
+        // Sort by weight descending
+        neighbors.sort((a, b) => b.weight - a.weight);
+
+        // Top 20
+        const top20 = neighbors.slice(0, 20);
+
+        if (top20.length > 0) {
+          const h = document.createElement('div');
+          h.className = 'section-header';
+          h.textContent = "Top Relationships";
+          relsC.appendChild(h);
+
+          const ul = document.createElement('ul');
+
+          top20.forEach(rel => {
+            const li = createNodeListItem(rel.node);
+            ul.appendChild(li);
+          });
+          relsC.appendChild(ul);
+        }
+      }
+
+      // Cache indexOf lookup
+      metaC.innerHTML = `deg: ${adj[nodeIndex].length} • weight: ${(n.meta.norm ?? 0).toFixed(3)} • id: ${n.id}`;
+    }
+
+    /** HELPERS ---------------------------------------------------------- */
+
+    function centerOnNode(node) {
+      if (sim) {
+        sim.force("center", d3.forceCenter(node.x, node.y));
+        sim.alpha(0.3).restart();
+        setTimeout(() => {
+          sim.force("center", d3.forceCenter(width / 2, height / 2));
+        }, 1000);
+      }
+    }
+
+    function nodeName(node) {
+      return node.name || node.id;
+    }
+
+    function createNodeListItem(node) {
+      const li = document.createElement('li');
+      li.className = 'node-list-item';
+      li.setAttribute('data-node-id', node.id);
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'name';
+      nameSpan.textContent = nodeName(node);
+
+      const weightSpan = document.createElement('span');
+      weightSpan.className = 'weight';
+      weightSpan.textContent = (node.meta.norm || 0).toFixed(3);
+
+      li.appendChild(nameSpan);
+      li.appendChild(weightSpan);
+
+      li.addEventListener('click', () => {
+        selectNode(node, true);
+      });
+
+      return li;
+    }
+
+    function updateSelectedNodesList() {
+      debug('updateSelectedNodesList called, selectedNodes.size:', selectedNodes.size);
+      if (selectedNodes.size === 0) {
+        selectedNodesContainer.innerHTML = '';
+        debug('No selected nodes, cleared container');
+        return;
+      }
+
+      let html = '<h3>Selected Nodes</h3>';
+      selectedNodes.forEach(node => {
+        const title = nodeName(node);
+        debug('Adding selected node to list:', title);
+        html += `
+          <div class="selected-item" data-node-id="${node.id}">
+            <span class="name">${title}</span>
+            <span class="unselect" data-node-id="${node.id}">×</span>
+          </div>
+        `;
+      });
+      selectedNodesContainer.innerHTML = html;
+      debug('Updated selected nodes container HTML');
+
+      // Add click handlers for viewing node details
+      selectedNodesContainer.querySelectorAll('.selected-item').forEach(item => {
+        item.addEventListener('click', (e) => {
+          if (e.target.classList.contains('unselect')) return; // Don't trigger on unselect
+          const nodeId = item.getAttribute('data-node-id');
+          const node = Array.from(selectedNodes).find(n => n.id === nodeId);
+          if (node) updatePanel(node);
+        });
+      });
+
+      // Add click handlers for unselect buttons
+      selectedNodesContainer.querySelectorAll('.unselect').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const nodeId = btn.getAttribute('data-node-id');
+          const node = Array.from(selectedNodes).find(n => n.id === nodeId);
+          debug('Unselect button clicked for node:', nodeId, node);
+          if (node) {
+            selectedNodes.delete(node);
+            node.meta.selected = false;
+            debug('Node unselected, selectedNodes.size:', selectedNodes.size);
+            updateSelectedNodesList();
+          }
+        });
+      });
+    }
+
+    function updateTopNodesList() {
+      // Get top 10 nodes by weight, excluding selected and denied nodes
+      const topNodes = nodes
+        .filter(n => !n.meta.selected && !n.meta.denied)
+        .sort((a, b) => (b.meta.weight || 0) - (a.meta.weight || 0))
+        .slice(0, 10);
+
+      if (topNodes.length === 0) {
+        topNodesContainer.innerHTML = '';
+        return;
+      }
+
+      const container = document.createElement('div');
+      const h3 = document.createElement('h3');
+      h3.textContent = 'Top Nodes';
+      container.appendChild(h3);
+
+      topNodes.forEach(node => {
+        const li = createNodeListItem(node);
+        container.appendChild(li);
+      });
+
+      topNodesContainer.innerHTML = '';
+      topNodesContainer.appendChild(container);
+    }
+
+    function updateDeniedNodesList() {
+      // Get all denied nodes sorted by name
+      const deniedNodes = nodes
+        .filter(n => n.meta.denied)
+        .sort((a, b) => nodeName(a).localeCompare(nodeName(b)));
+
+      if (deniedNodes.length === 0) {
+        deniedNodesContainer.innerHTML = '';
+        return;
+      }
+
+      const container = document.createElement('div');
+      const h3 = document.createElement('h3');
+      h3.textContent = 'Denied Nodes';
+      container.appendChild(h3);
+
+      deniedNodes.forEach(node => {
+        const item = document.createElement('div');
+        item.className = 'denied-item';
+        item.setAttribute('data-node-id', node.id);
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'name';
+        nameSpan.textContent = nodeName(node);
+
+        const unDenyBtn = document.createElement('span');
+        unDenyBtn.className = 'undeny';
+        unDenyBtn.textContent = '×';
+        unDenyBtn.setAttribute('data-node-id', node.id);
+
+        item.appendChild(nameSpan);
+        item.appendChild(unDenyBtn);
+        container.appendChild(item);
+      });
+
+      deniedNodesContainer.innerHTML = '';
+      deniedNodesContainer.appendChild(container);
+
+      // Add click handlers for undeny buttons
+      deniedNodesContainer.querySelectorAll('.undeny').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const nodeId = btn.getAttribute('data-node-id');
+          const node = nodes.find(n => n.id === nodeId);
+          if (node) {
+            toggleDenied(node);
+          }
+        });
+      });
+    }
+
+    function exportSelection() {
+      if (selectedNodes.size === 0) {
+        alert("Please select at least one node to export.");
+        return;
+      }
+
+      // 1. Identify nodes to export: selected + 1-hop neighbors
+      const exportNodesSet = new Set();
+      const selectedArray = Array.from(selectedNodes);
+
+      // Add selected nodes
+      selectedArray.forEach(n => exportNodesSet.add(n));
+
+      // Add neighbors
+      selectedArray.forEach(n => {
+        const idx = nodes.indexOf(n);
+        if (idx !== -1 && adj[idx]) {
+          adj[idx].forEach(neighbor => {
+            exportNodesSet.add(nodes[neighbor.j]);
+          });
+        }
+      });
+
+      const exportNodes = Array.from(exportNodesSet);
+      const exportNodeIds = new Set(exportNodes.map(n => n.id));
+
+      // 2. Filter links: include only if both source and target are in exportNodes
+      const exportLinks = [];
+      // We need to iterate over ALL original links to find connections between our export nodes
+      // Note: 'links' array in d3 simulation has source/target as objects. 
+      // We need to reconstruct the original link format (source ID, target ID)
+
+      // However, iterating d3 links is easier since we have objects.
+      links.forEach(link => {
+        const sourceNode = (typeof link.source === 'object') ? link.source : nodes[link.source];
+        const targetNode = (typeof link.target === 'object') ? link.target : nodes[link.target];
+
+        if (exportNodeIds.has(sourceNode.id) && exportNodeIds.has(targetNode.id)) {
+          exportLinks.push({
+            source: sourceNode.id,
+            target: targetNode.id,
+            w: link.w
+          });
+        }
+      });
+
+      // 3. Construct JSON
+      const exportData = {
+        entities: exportNodes.map(n => ({
+          id: n.id,
+          ...n.meta // Include all metadata (description, image, etc.)
+        })),
+        links: exportLinks
+      };
+
+      // 4. Download
+      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(exportData, null, 2));
+      const downloadAnchorNode = document.createElement('a');
+      downloadAnchorNode.setAttribute("href", dataStr);
+      downloadAnchorNode.setAttribute("download", "graph_selection.json");
+      document.body.appendChild(downloadAnchorNode); // required for firefox
+      downloadAnchorNode.click();
+      downloadAnchorNode.remove();
+    }
+
+    function importGraph(data, silent = false) {
+      if (!data.entities || !data.links) {
+        if (!silent) alert("Invalid graph format: missing entities or links");
+        return;
+      }
+
+      console.log(`Importing ${data.entities.length} entities and ${data.links.length} links...`);
+
+      // 1. Merge Nodes
+      const existingNodeMap = new Map(nodes.map(n => [n.id, n]));
+      let newNodesCount = 0;
+
+      data.entities.forEach(entity => {
+        if (existingNodeMap.has(entity.id)) {
+          // Node with same id exist, keep it and pass.
+        } else {
+          // Create new node
+          let newNode = {
+            id: entity.id,
+            x: Math.random() * width,
+            y: Math.random() * height,
+            vx: 0, vy: 0,
+            meta: { ...entity } // Copy all properties from entity to meta
+          };
+          // Remove id from meta to avoid duplication
+          delete newNode.meta.id;
+          delete newNode.meta.selected;
+
+          // Ensure essential meta properties exist
+          if (newNode.meta.weight === undefined) newNode.meta.weight = DECAY_RESIDUAL;
+
+          nodes.push(newNode);
+          existingNodeMap.set(newNode.id, newNode);
+          newNodesCount++;
+        }
+      });
+
+      // 2. Merge Links
+      // We need to check if links already exist to avoid duplicates
+      // Create a map of "sourceId|targetId" -> linkObject
+      const existingLinkMap = new Map();
+      links.forEach(l => {
+        const sId = (typeof l.source === 'object') ? l.source.id : nodes[l.source].id;
+        const tId = (typeof l.target === 'object') ? l.target.id : nodes[l.target].id;
+        // Store both directions to handle undirected graph logic if needed, 
+        // but D3 links are directed. We'll assume directed for uniqueness key.
+        existingLinkMap.set(`${sId}|${tId}`, l);
+      });
+
+      let newLinksCount = 0;
+      data.links.forEach(l => {
+        const key = `${l.source}|${l.target}`;
+        if (existingLinkMap.has(key)) {
+          // Link exists, average the weight
+          const existing = existingLinkMap.get(key);
+          existing.w = (existing.w + l.w) / 2;
+        } else {
+          // Add new link
+          // We need to find the actual node objects/indices
+          const sourceNode = existingNodeMap.get(l.source);
+          const targetNode = existingNodeMap.get(l.target);
+
+          if (sourceNode && targetNode) {
+            links.push({
+              source: sourceNode,
+              target: targetNode,
+              w: l.w
+            });
+            newLinksCount++;
+          } else {
+            console.warn(`Skipping link ${l.source} -> ${l.target}: node not found`);
+          }
+        }
+      });
+
+      console.log(`Import complete. Added ${newNodesCount} nodes and ${newLinksCount} links.`);
+
+      // 3. Rebuild Adjacency List
+      adj = Array.from({ length: nodes.length }, () => []);
+      const nodeIndexMap = new Map(nodes.map((n, i) => [n.id, i]));
+
+      links.forEach(l => {
+        const sId = (typeof l.source === 'object') ? l.source.id : l.source;
+        const tId = (typeof l.target === 'object') ? l.target.id : l.target;
+
+        // Our new links are pushed as objects {source: nodeObj, target: nodeObj}.
+        // Existing links are already objects.
+
+        const sNode = (typeof l.source === 'object') ? l.source : existingNodeMap.get(l.source);
+        const tNode = (typeof l.target === 'object') ? l.target : existingNodeMap.get(l.target);
+
+        if (sNode && tNode) {
+          const sIdx = nodeIndexMap.get(sNode.id);
+          const tIdx = nodeIndexMap.get(tNode.id);
+
+          if (sIdx !== undefined && tIdx !== undefined) {
+            adj[sIdx].push({ j: tIdx, w: l.w });
+            adj[tIdx].push({ j: sIdx, w: l.w });
+          }
+        }
+      });
+
+      // Sort adj for performance/logic consistency
+      adj = adj.map(nbs => nbs.sort((a, b) => b.w - a.w));
+
+      // 4. Update Simulation
+      sim.nodes(nodes);
+      sim.force("link").links(links);
+
+      // 5. Refresh Visuals
+      normalizeVisual();
+      updateSelectedNodesList();
+      updateTopNodesList();
+
+      if (!silent) alert(`Imported ${newNodesCount} new nodes and ${newLinksCount} new links.`);
+    }
+
+    function searchNodes(query) {
+      if (!query.trim()) {
+        clearSearch(false);
+        return;
+      }
+
+      const results = nodes.filter(node => {
+        const title = nodeName(node).toLowerCase();
+        const id = node.id.toLowerCase();
+        const searchTerm = query.toLowerCase();
+        return title.includes(searchTerm) || id.includes(searchTerm);
+      })
+        .sort((a, b) => (b.meta.weight || 0) - (a.meta.weight || 0)) // Sort by weight descending
+        .slice(0, 10); // Limit to 10 results
+
+      currentSearchResults = results;
+      displaySearchResults(results);
+    }
+
+    function displaySearchResults(results) {
+      searchResults.innerHTML = '';
+
+      if (results.length === 0) {
+        const noResults = document.createElement('div');
+        noResults.textContent = 'No nodes found';
+        noResults.style.cssText = 'padding:.4rem .6rem; color:#88caa7; font-style:italic;';
+        searchResults.appendChild(noResults);
+        return;
+      }
+
+      results.forEach((node, index) => {
+        if (node.meta.selected) {
+          return;
+        }
+        const result = document.createElement('div');
+        result.className = 'result';
+        result.textContent = nodeName(node);
+        result.addEventListener('click', () => selectNodeFromResult(node));
+        searchResults.appendChild(result);
+      });
+    }
+
+    function selectNode(node, selectOnly = false) {
+      debug('selectNode called for:', node.id, node.name);
+
+      if (selectedNodes.has(node)) {
+        if (selectOnly) {
+          // Just update panel, don't deselect
+          updatePanel(node);
+        } else {
+          // Deselect if already selected
+          selectedNodes.delete(node);
+          node.meta.selected = false;
+          debug('Node deselected');
+          updatePanel(node);
+          updateSelectedNodesList();
+        }
+      } else {
+        selectedNodes.add(node);     // Add to selection
+        node.meta.selected = true;
+        reseedFromNode(node);        // Only reseed when selecting
+        debug('Node selected');
+        updatePanel(node);
+        updateSelectedNodesList();
+      }
+    }
+
+    function toggleDenied(node) {
+      node.meta.denied = !node.meta.denied;
+      debug('Node denied state toggled:', node.id, node.meta.denied);
+
+      // If denying a selected node, unselect it
+      if (node.meta.denied && node.meta.selected) {
+        selectedNodes.delete(node);
+        node.meta.selected = false;
+        updateSelectedNodesList();
+      }
+
+      // Set weight to 0 if denied, otherwise trigger reseed
+      if (node.meta.denied) {
+        node.meta.weight = 0;
+      }
+
+      // Reseed to redistribute weights
+      reseed();
+    }
+
+    function clearSearch(clearQuery = true) {
+      if (clearQuery) searchInput.value = '';
+      searchResults.innerHTML = '';
+      currentSearchResults = [];
+    }
+
+    function selectNodeFromResult(node) {
+      selectNode(node);
+      clearSearch(false);
+    }
+
+    // Search input event listeners
+    searchInput.addEventListener('input', (e) => {
+      searchNodes(e.target.value);
+    });
+
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        clearSearch();
+        searchInput.blur();
+      } else if (e.key === 'ArrowDown' && currentSearchResults.length > 0) {
+        e.preventDefault();
+        const firstResult = searchResults.querySelector('.result');
+        if (firstResult) firstResult.focus();
+      }
+    });
+
+    // Keyboard navigation for search results
+    searchResults.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const results = Array.from(searchResults.querySelectorAll('.result'));
+        const currentIndex = results.indexOf(e.target);
+
+        if (e.key === 'ArrowDown') {
+          const nextIndex = (currentIndex + 1) % results.length;
+          results[nextIndex].focus();
+        } else {
+          const prevIndex = currentIndex <= 0 ? results.length - 1 : currentIndex - 1;
+          results[prevIndex].focus();
+        }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        e.target.click();
+      }
+    });
+
+
+    /** HELPERS ---------------------------------------------------------- */
+
+    function drawNodeVisual(n) {
+      const [r, g, b] = nodeRGB(n); const a = (n.meta.alpha ?? 0.6) * 255; const t = n.meta.norm ?? 0; const isSelected = n.meta.selected; const isHL = (hovered === n) || isSelected; const d = 2 * n.r;
+
+      // glow
+      if (t > THRESH_WEIGHT) {
+        const ctx = drawingContext; ctx.save();
+        ctx.shadowBlur = (isHL ? 14 : 8) + (t - THRESH_WEIGHT) * 24 / (1 - THRESH_WEIGHT);
+        ctx.shadowColor = `rgba(${r},${g},${b},0.9)`; fill(r, g, b, a); circle(n.x, n.y, d); ctx.restore();
+      } else { fill(r, g, b, a); circle(n.x, n.y, d); }
+
+      // image & name when strong
+      const meta = n.meta || {};
+      if (t > THRESH_WEIGHT && meta.image) {
+        const rec = ensureImage(meta.image);
+        if (rec && rec.ok && rec.img) {
+          const ctx = drawingContext; ctx.save();
+          ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2); ctx.closePath(); ctx.clip();
+          const iw = rec.w, ih = rec.h, box = d, scale = Math.max(box / iw, box / ih);
+          const sw = iw * scale, sh = ih * scale, sx = n.x - sw / 2, sy = n.y - sh / 2;
+          ctx.drawImage(rec.img.canvas ?? rec.img.elt ?? rec.img, sx, sy, sw, sh); ctx.restore();
+          noFill(); stroke(r, g, b, 200); circle(n.x, n.y, d + 2); noStroke();
+        }
+        push(); fill(0, 0, 0, 180); textAlign(CENTER, CENTER);
+        textSize(Math.max(10, Math.min(16, n.r * 0.9))); text(nodeName(n), n.x + 1, n.y + 1);
+        fill(0, 255, 130); text(nodeName(n), n.x, n.y); pop();
+      }
+
+      // outline on hover/selected
+      if (isHL) { noFill(); stroke(r, g, b, 220); circle(n.x, n.y, d + 3); noStroke(); }
+
+      // bright outline for selected nodes
+      if (isSelected) {
+        noFill();
+        stroke(0, 255, 130, 255);
+        strokeWeight(2);
+        circle(n.x, n.y, d + 6);
+        strokeWeight(1);
+        noStroke();
+      }
+
+      // keep strong nodes within view margins
+      if (t > THRESH_WEIGHT) {
+        n.x = constrain(n.x, n.r + 2, width - n.r - 2);
+        n.y = constrain(n.y, n.r + 2, height - n.r - 2);
+      }
+    }
+
+    function pickNode(mx, my, tol = 10) {
+      // Adjust mouse coordinates for pan offset and zoom
+      const x = (mx - offsetX) / zoom;
+      const y = (my - offsetY) / zoom;
+      const tolWorld = tol / zoom;
+
+      let best = null, d2min = tolWorld * tolWorld;
+      for (const n of nodes) {
+        const dx = n.x - x, dy = n.y - y, d2 = dx * dx + dy * dy;
+        if (d2 < d2min) { best = n; d2min = d2; }
+      }
+      return best;
+    }
+
+    function drawTooltip(n) {
+      // Check if node is visible in current viewport
+      const minX = -offsetX / zoom;
+      const maxX = (width - offsetX) / zoom;
+      const minY = -offsetY / zoom;
+      const maxY = (height - offsetY) / zoom;
+
+      // Add a small buffer for the tooltip itself
+      if (n.x < minX || n.x > maxX || n.y < minY || n.y > maxY) return;
+
+      // Scale text size inversely to zoom to keep it constant on screen
+      const baseSize = 20;
+      const scaledSize = baseSize / zoom;
+      textSize(scaledSize);
+
+      const pad = 1 / zoom;
+      const lh = scaledSize;
+
+      let name = nodeName(n);
+      // Truncate to 40 chars
+      if (name.length > 40) name = name.substring(0, 37) + '...';
+      const lines = [name];
+
+      const w = (2 / zoom) + lines.reduce((m, s) => Math.max(m, textWidth(s)), 0);
+      const h = pad + lh * lines.length;
+
+      // Constrain tooltip to visible area
+      // We need to calculate constraints in world coordinates
+      const x = constrain(n.x + (14 / zoom), minX, maxX - w - (2 / zoom));
+      const y = constrain(n.y - (10 / zoom), minY, maxY - h - (2 / zoom));
+
+      noStroke(); fill(0, 180); rect(x, y, w, h, 0);  // No rounding, reduced opacity
+      noStroke(); fill(0, 255, 130);
+      for (let i = 0; i < lines.length; i++) text(lines[i], x + pad, y + lh * (i + 1));
+
+      // Reset text size for other elements
+      textSize(12);
+    }
+
+    function nodeRGB(n) {
+      // Grey out denied nodes
+      if (n.meta.denied) {
+        return [100, 100, 100];
+      }
+      const t = n.meta.norm ?? 0;
+      const g = Math.round(80 + t * (255 - 80));
+      const b = Math.round(20 + t * 80);
+      return [0, g, b];
+    }
+
+    function linkRGBA(a) {
+      const alpha = 0.03 + 0.35 * a;
+      return [0, 200, 80, 255 * alpha];
+    }
+
+    function ensureImage(url) {
+      if (!url) return null;
+      let rec = imageCache.get(url);
+      if (rec) return rec;
+      rec = { img: null, ok: false, w: 0, h: 0 };
+      imageCache.set(url, rec);
+      loadImage(url, (img) => { rec.img = img; rec.ok = true; rec.w = img.width; rec.h = img.height; }, () => { rec.ok = false; });
+      return rec;
+    }
+
+    function generateRandomHex(bytes) {
+      const array = new Uint8Array(bytes);
+      window.crypto.getRandomValues(array);
+      return Array.from(array, byte => byte.toString(16).padStart(2, '0')).join('');
+    }
+  </script>
+</body>
+
+</html>
